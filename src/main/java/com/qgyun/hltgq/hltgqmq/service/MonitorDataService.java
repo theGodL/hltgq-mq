@@ -286,6 +286,12 @@ public class MonitorDataService {
     /** stcd → site_id 缓存 */
     private final ConcurrentMap<String, String> stcdSiteCache = new ConcurrentHashMap<>();
 
+    /** 标准站码长度：站点表 iofhpi 为 10 位站码（如 8000000002） */
+    private static final int STD_STCD_LENGTH = 10;
+
+    /** 已打印过"站码补零适配"日志的原始站码，避免每条报文刷日志 */
+    private final Set<String> stcdNormalizeLogged = ConcurrentHashMap.newKeySet();
+
     /** 入库失败丢弃的消息计数（便于监控） */
     private final AtomicLong droppedMessageCount = new AtomicLong(0);
 
@@ -338,17 +344,32 @@ public class MonitorDataService {
                 return;
             }
 
-            String stcd = entity.has("STCD") ? entity.get("STCD").asText() : "";
-            if (stcd.isEmpty()) {
+            String rawStcd = entity.has("STCD") ? entity.get("STCD").asText().trim() : "";
+            if (rawStcd.isEmpty()) {
                 log.warn("消息缺少STCD字段: {}", message);
                 return;
             }
 
-            // 通过stcd查找站点ID，找不到则丢弃该报文
+            // 站码规范化：部分设备站码无法修改，上报时在 10 位站码前补零成 24 位
+            // （如 000000000000008000000002），统一剥离前导零按后 10 位匹配站点并入库
+            String stcd = normalizeStcd(rawStcd);
+
+            // 通过stcd查找站点ID，找不到则丢弃该报文（规范化站码未命中时回退原始站码，
+            // 兼容站点表按完整站码登记的极端情况）
             String site = lookupSite(stcd);
+            if (site == null && !stcd.equals(rawStcd)) {
+                site = lookupSite(rawStcd);
+                if (site != null) {
+                    stcd = rawStcd;
+                }
+            }
             if (site == null) {
-                log.warn("未找到stcd对应的site, 丢弃报文: stcd={}, tag={}", stcd, tag);
+                log.warn("未找到stcd对应的site, 丢弃报文: stcd={}, rawStcd={}, tag={}", stcd, rawStcd, tag);
                 return;
+            }
+            if (!stcd.equals(rawStcd) && stcdNormalizeLogged.add(rawStcd)) {
+                log.info("站码补零适配生效: 原始站码 {} → 标准化站码 {}（取后{}位）, tag={}",
+                         rawStcd, stcd, STD_STCD_LENGTH, tag);
             }
 
             // 收到报文即标记站点在线
@@ -978,6 +999,29 @@ public class MonitorDataService {
     private boolean isSoftDeleteFilterEnabled() {
         Set<String> cols = tableColumnsCache.get("t_auto_hltgq_water_rain_info");
         return cols != null && cols.contains("deleted");
+    }
+
+    /**
+     * 站码规范化：超过 10 位且高位全为 0 时取后 10 位作为标准站码。
+     * 典型场景：麻塘湖水质设备站码无法修改，上报 000000000000008000000002（24 位），
+     * 站点表登记 8000000002（10 位），软件侧按后 10 位适配；前段含非 0 字符则原样返回，
+     * 不影响既有 10 位站码，也不影响少数按完整站码登记的站点（由调用方回退原值兜底）。
+     */
+    private String normalizeStcd(String stcd) {
+        if (stcd == null) {
+            return null;
+        }
+        String s = stcd.trim();
+        if (s.length() <= STD_STCD_LENGTH) {
+            return s;
+        }
+        int headLen = s.length() - STD_STCD_LENGTH;
+        for (int i = 0; i < headLen; i++) {
+            if (s.charAt(i) != '0') {
+                return s;
+            }
+        }
+        return s.substring(headLen);
     }
 
     /**
