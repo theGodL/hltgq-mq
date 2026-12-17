@@ -106,19 +106,10 @@ public class GatePushService {
         wtColumns = loadColumns("t_auto_hltgq_water_wt_nfo", "流量表");
         msgColumns = loadColumns("t_auto_hltgq_water_msg_info", "报文流水表");
 
-        // 启动期打印关键配置，便于上线核对白名单与单位系数
+        // 启动期打印关键配置，便于上线核对单位系数与地址映射
         int siteMapSize = props.getSiteMap() != null ? props.getSiteMap().size() : 0;
-        int whitelistSize = props.getIpWhitelist() != null ? props.getIpWhitelist().size() : 0;
-        int trustedProxySize = props.getTrustedProxies() != null ? props.getTrustedProxies().size() : 0;
-        log.info("一体化闸门推送: 水位换算系数={}, 闸位换算系数={}, 地址映射={}条, 来源IP白名单={}条({}), 可信反代={}条({}), 明文JSON数组推送已启用",
-                props.getWaterLevelScale(), props.getOpenValueScale(), siteMapSize, whitelistSize, props.getIpWhitelist(),
-                trustedProxySize, props.getTrustedProxies());
-        if (whitelistSize == 0) {
-            log.error("一体化闸门推送: gate-push.ip-whitelist 未配置, 所有推送请求将被拒绝(403)");
-        }
-        if (trustedProxySize == 0) {
-            log.warn("一体化闸门推送: gate-push.trusted-proxies 未配置, 不采信任何反向代理请求头(经nginx访问时将按代理IP校验白名单)");
-        }
+        log.info("一体化闸门推送: 水位换算系数={}, 闸位换算系数={}, 地址映射={}条, 明文JSON数组推送已启用(来源IP白名单由nginx控制)",
+                props.getWaterLevelScale(), props.getOpenValueScale(), siteMapSize);
     }
 
     private Set<String> loadColumns(String table, String name) {
