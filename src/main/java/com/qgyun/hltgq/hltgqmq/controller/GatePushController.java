@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.qgyun.hltgq.hltgqmq.config.GatePushProperties;
 import com.qgyun.hltgq.hltgqmq.service.GatePushService;
-import com.qgyun.hltgq.hltgqmq.util.GatePushCrypto;
+import com.qgyun.hltgq.hltgqmq.util.GatePushJson;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,21 +15,21 @@ import org.springframework.web.bind.annotation.RestController;
 import javax.servlet.http.HttpServletRequest;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
-import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
- * 一体化闸门 HTTP 推送接收接口（慧图物联网平台 全渠道 all_canal 协议）。
+ * 一体化闸门 HTTP 推送接收接口（慧图物联网平台新版明文 JSON 数组推送）。
  *
- * 设备方推送方式：POST application/x-www-form-urlencoded，表单字段
- * {@code data_dict=加密串}（Base64(IV[16字节]+密文)，AES/CFB8/NoPadding，key=项目 appkey）。
- * 解密后为统一信封 {appkey, address, command, url, protocol, real_data, type}。
- * 成功返回 {"code":200}（文档强制要求包含 code:200），失败返回非 200 的 code 供设备方重试。
+ * 请求：POST application/json，明文 JSON 数组，单条记录含 headers/messageType/deviceId/properties/timestamp；
+ * 字段口径按《慧达全渠道产品-物模型-2026_12_17》（camelCase）。
+ * 来源 IP 白名单由 gate-push.ip-whitelist 配置控制；经 nginx 反代时仅对 gate-push.trusted-proxies
+ * 配置的可信代理采信 X-Forwarded-For 最右一跳（不采信可被客户端伪造的 X-Real-IP）。
  *
- * 联调兼容：gate-push.allow-plaintext=true 时允许明文信封 JSON 直推（生产保持 false）。
- * 对外访问端口：docker-compose 映射宿主机 8081 → 容器 8080，即 http://<服务器IP>:8081/api/device/push
+ * 成功返回 {"code":200}（设备方强制要求包含 code:200），失败返回非 200 的 code 并打日志供设备方重试/排查。
+ * 对外访问端口：docker 宿主机 8081 → 容器 8080，即 http://<服务器IP>:8081/api/device/push
  */
 @RestController
 @RequestMapping("/api/device/push")
@@ -37,7 +37,7 @@ public class GatePushController {
 
     private static final Logger log = LoggerFactory.getLogger(GatePushController.class);
 
-    /** 请求体大小硬上限（正常加密报文仅数 KB，防公网暴露接口被超大 body 打满堆） */
+    /** 请求体大小硬上限（正常报文仅数 KB，防接口被超大 body 打满堆） */
     private static final long MAX_BODY_CHARS = 256 * 1024L;
 
     @Autowired
@@ -50,75 +50,50 @@ public class GatePushController {
 
     @PostMapping
     public Map<String, Object> push(HttpServletRequest request) {
+        String clientIp = resolveClientIp(request);
+        if (!isWhitelisted(clientIp)) {
+            log.warn("一体化闸门推送来源IP不在白名单, 拒绝: clientIp={}, remoteAddr={}, xRealIp={}, xff={}",
+                    snippet(clientIp, 64), snippet(request.getRemoteAddr(), 64),
+                    snippet(request.getHeader("X-Real-IP"), 120), snippet(request.getHeader("X-Forwarded-For"), 200));
+            return error(403, "forbidden");
+        }
+
+        String trimmed = "";
         try {
             String body = readBody(request);
-            String dataDict = null;
-            String plainJson = null;
-
-            String contentType = request.getContentType();
-            String trimmed = body == null ? "" : body.trim();
-            boolean form = contentType != null
-                    && contentType.toLowerCase().contains("application/x-www-form-urlencoded");
-
-            if (form || trimmed.startsWith("data_dict=")) {
-                dataDict = parseFormValue(trimmed, "data_dict");
-                if (dataDict == null && !trimmed.isEmpty() && !trimmed.contains("=")) {
-                    dataDict = trimmed; // 纯加密串兜底
-                }
-            } else if (trimmed.startsWith("{")) {
-                // JSON 形态：{"data_dict":"..."} 或 明文信封 JSON 直推
-                JsonNode node = null;
-                try {
-                    node = GatePushCrypto.parseLooseJson(trimmed, objectMapper);
-                } catch (Exception ignore) {
-                }
-                if (node != null && node.isObject() && node.has("data_dict")) {
-                    dataDict = node.get("data_dict").asText("");
-                } else {
-                    plainJson = trimmed;
-                }
-            } else if (!trimmed.isEmpty()) {
-                dataDict = trimmed; // 纯 base64 加密串兜底
+            trimmed = body == null ? "" : body.trim();
+            // 剥离头部 UTF-8 BOM，避免带 BOM 的数组报文解析失败
+            while (!trimmed.isEmpty() && trimmed.charAt(0) == '\uFEFF') {
+                trimmed = trimmed.substring(1).trim();
             }
-
-            if (plainJson == null && (dataDict == null || dataDict.isEmpty())) {
-                log.warn("一体化闸门推送请求体为空: contentType={}, remote={}",
-                        contentType, request.getRemoteAddr());
+            if (trimmed.isEmpty()) {
+                log.warn("一体化闸门推送请求体为空: clientIp={}", snippet(clientIp, 64));
                 return error(400, "invalid request");
             }
-
-            String payload;
-            if (plainJson != null) {
-                if (!properties.isAllowPlaintext()) {
-                    log.warn("一体化闸门推送收到明文JSON但 gate-push.allow-plaintext=false, 拒绝: remote={}",
-                            request.getRemoteAddr());
-                    return error(400, "invalid request");
-                }
-                payload = plainJson;
-            } else {
-                try {
-                    payload = GatePushCrypto.decrypt(dataDict, properties.getAppkey());
-                } catch (IllegalStateException e) {
-                    // appkey 未配置属服务端配置问题（非请求方错误），走通用错误返回
-                    throw e;
-                } catch (Exception e) {
-                    throw new IllegalArgumentException("data_dict解密失败: " + e.getMessage(), e);
-                }
+            JsonNode arr;
+            try {
+                arr = GatePushJson.parseLooseJson(trimmed, objectMapper);
+            } catch (Exception e) {
+                throw new IllegalArgumentException("推送报文不是合法JSON数组: "
+                        + snippet(String.valueOf(e.getMessage()), 200), e);
             }
-
-            gatePushService.process(payload);
-
+            if (arr == null || !arr.isArray()) {
+                throw new IllegalArgumentException("推送报文不是JSON数组");
+            }
+            gatePushService.processIotArray(arr);
             Map<String, Object> ok = new LinkedHashMap<>();
             ok.put("code", 200);
             ok.put("msg", "success");
             return ok;
         } catch (IllegalArgumentException e) {
-            // 永久性请求错误（报文/解密/协议不合法）：不回显内部异常细节，返回非200 code
-            log.warn("一体化闸门推送请求无效: remote={}, reason={}", request.getRemoteAddr(), e.getMessage());
+            // 永久性请求错误（报文/协议不合法）：返回非200 code并打日志便于排查
+            log.warn("一体化闸门推送请求无效: clientIp={}, reason={}, bodyLen={}, body={}",
+                    snippet(clientIp, 64), snippet(String.valueOf(e.getMessage()), 300),
+                    trimmed.length(), snippet(trimmed, 200));
             return error(400, "invalid request");
         } catch (Exception e) {
             // 瞬态错误（DB 等）：记录堆栈，仅返回通用错误供设备方重试
-            log.error("一体化闸门推送接口处理失败: remote={}", request.getRemoteAddr(), e);
+            log.error("一体化闸门推送接口处理失败: clientIp={}", snippet(clientIp, 64), e);
             return error(500, "server error");
         }
     }
@@ -148,31 +123,89 @@ public class GatePushController {
         }
     }
 
-    private String parseFormValue(String body, String key) {
-        if (body == null || body.isEmpty()) {
-            return null;
-        }
-        for (String pair : body.split("&")) {
-            if (pair.isEmpty()) {
-                continue;
-            }
-            int eq = pair.indexOf('=');
-            String k = eq >= 0 ? pair.substring(0, eq) : pair;
-            String v = eq >= 0 ? pair.substring(eq + 1) : "";
-            try {
-                k = URLDecoder.decode(k, "UTF-8");
-            } catch (Exception ignore) {
-            }
-            if (key.equals(k)) {
-                try {
-                    // URLDecoder 会把 base64 的 '+' 解成空格，GatePushCrypto.decrypt 中会还原
-                    return URLDecoder.decode(v, "UTF-8");
-                } catch (Exception e) {
-                    return v;
+    /**
+     * 解析真实来源 IP：仅当 TCP 来源在 gate-push.trusted-proxies 可信反向代理列表中时，
+     * 才采信 X-Forwarded-For 最右一跳（反代 $proxy_add_x_forwarded_for 追加的最近一跳，
+     * 客户端无法伪造前置值）；不采信 X-Real-IP（nginx 未显式覆盖时可被客户端伪造）。
+     * 其他来源一律直接使用 remoteAddr，防伪造请求头绕过白名单。
+     */
+    private String resolveClientIp(HttpServletRequest request) {
+        String remoteAddr = normalizeIp(request.getRemoteAddr());
+        if (isTrustedProxy(remoteAddr)) {
+            String xff = request.getHeader("X-Forwarded-For");
+            if (xff != null && !xff.trim().isEmpty()) {
+                String[] parts = xff.split(",");
+                for (int i = parts.length - 1; i >= 0; i--) {
+                    String t = normalizeIp(parts[i]);
+                    if (!t.isEmpty()) {
+                        return t;
+                    }
                 }
             }
         }
-        return null;
+        return remoteAddr;
+    }
+
+    private boolean isTrustedProxy(String remoteAddr) {
+        List<String> trusted = properties.getTrustedProxies();
+        if (trusted == null || trusted.isEmpty() || remoteAddr == null || remoteAddr.isEmpty()) {
+            return false;
+        }
+        for (String t : trusted) {
+            if (t != null && remoteAddr.equals(normalizeIp(t))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isWhitelisted(String clientIp) {
+        List<String> whitelist = properties.getIpWhitelist();
+        if (whitelist == null || whitelist.isEmpty() || clientIp == null || clientIp.isEmpty()) {
+            return false;
+        }
+        for (String allow : whitelist) {
+            if (allow != null && clientIp.equals(normalizeIp(allow))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeIp(String ip) {
+        if (ip == null) {
+            return "";
+        }
+        String s = ip.trim();
+        if (s.startsWith("[") && s.endsWith("]")) {
+            s = s.substring(1, s.length() - 1).trim();
+        }
+        if ("0:0:0:0:0:0:0:1".equals(s)) {
+            s = "::1";
+        }
+        if (s.regionMatches(true, 0, "::ffff:", 0, 7)) {
+            s = s.substring(7);
+        }
+        return s;
+    }
+
+    /** 日志摘要脱敏：控制字符替换为空格并截断 */
+    private static String snippet(String s, int maxLen) {
+        if (s == null || s.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(s.length(), maxLen + 3));
+        for (int i = 0; i < s.length() && i < maxLen; i++) {
+            char c = s.charAt(i);
+            if (c <= 0x1F || c == 0x7F) {
+                c = ' ';
+            }
+            sb.append(c);
+        }
+        if (s.length() > maxLen) {
+            sb.append("...");
+        }
+        return sb.toString();
     }
 
     private Map<String, Object> error(int code, String msg) {

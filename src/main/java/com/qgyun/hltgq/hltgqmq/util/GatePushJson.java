@@ -3,65 +3,14 @@ package com.qgyun.hltgq.hltgqmq.util;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import javax.crypto.Cipher;
-import javax.crypto.spec.IvParameterSpec;
-import javax.crypto.spec.SecretKeySpec;
-import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
-import java.util.Base64;
-
 /**
- * 一体化闸门推送报文解密/宽松解析工具（全渠道 all_canal 协议）。
+ * 一体化闸门推送报文宽松 JSON 解析工具（新版明文 JSON 数组协议）。
  *
- * 设备方加密方式：AES/CFB8/NoPadding 加密后 Base64；
- * data_dict = Base64(IV[16字节] + 密文)，key = 项目 appkey（ASCII 字符串）。
- * 解密后明文为 Python 风格单引号 JSON（dict repr），标准 JSON 解析失败时走宽松转换。
+ * 先按标准 JSON 解析；失败则按 Python 单引号字面量转换后重试（兼容设备方 Python dict 风格报文）。
  */
-public final class GatePushCrypto {
+public final class GatePushJson {
 
-    private GatePushCrypto() {
-    }
-
-    /**
-     * 解密 data_dict → 明文 JSON 字符串。
-     *
-     * @param dataDict 推送的表单字段 data_dict（Base64 密文串）
-     * @param appkey   项目 appkey（AES key）
-     */
-    public static String decrypt(String dataDict, String appkey) throws Exception {
-        if (dataDict == null || dataDict.trim().isEmpty()) {
-            throw new IllegalArgumentException("data_dict 为空");
-        }
-        if (appkey == null || appkey.trim().isEmpty()) {
-            throw new IllegalStateException("gate-push.appkey 未配置, 无法解密推送数据");
-        }
-        String key = appkey.trim();
-        int keyLen = key.getBytes(StandardCharsets.UTF_8).length;
-        if (keyLen != 16 && keyLen != 24 && keyLen != 32) {
-            // 与未配置同属服务端配置错误，统一抛 IllegalStateException（controller 返回 500）
-            throw new IllegalStateException("gate-push.appkey 长度非法(" + keyLen + "字节), 需16/24/32");
-        }
-        // 容错：表单 URL 解码可能把 base64 的 '+' 变成空格，还原；去掉换行
-        String normalized = dataDict.trim()
-                .replace(' ', '+')
-                .replace("\r", "")
-                .replace("\n", "");
-        byte[] raw;
-        try {
-            raw = Base64.getDecoder().decode(normalized);
-        } catch (IllegalArgumentException e) {
-            raw = Base64.getUrlDecoder().decode(normalized);
-        }
-        if (raw.length <= 16) {
-            throw new IllegalArgumentException("密文长度异常(需>16字节): " + raw.length);
-        }
-        byte[] iv = Arrays.copyOfRange(raw, 0, 16);
-        byte[] cipherBytes = Arrays.copyOfRange(raw, 16, raw.length);
-        Cipher cipher = Cipher.getInstance("AES/CFB8/NoPadding");
-        SecretKeySpec keySpec = new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "AES");
-        cipher.init(Cipher.DECRYPT_MODE, keySpec, new IvParameterSpec(iv));
-        byte[] plain = cipher.doFinal(cipherBytes);
-        return new String(plain, StandardCharsets.UTF_8);
+    private GatePushJson() {
     }
 
     /**
