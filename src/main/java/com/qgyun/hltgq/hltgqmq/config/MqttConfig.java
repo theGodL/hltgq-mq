@@ -119,6 +119,10 @@ public class MqttConfig {
                 if (gateAction) {
                     // DZJL 闸门开启期间每秒一帧，这里不打印收发日志（避免刷屏堵塞回调）；
                     // 动作帧日志由 MqttGateActionService 按“是否新动作”级别输出
+                } else if (topic != null && topic.equals("mthgq_data")) {
+                    // mthgq_data 变化推送（麻塘湖灌区二批闸门）：解析入库（帧缓存+节流），打印长度，全文 debug
+                    log.info("收到 MQTT 消息: topic={}, payload长度={}", topic, payloadStr.length());
+                    log.debug("MQTT 报文: topic={}, payload={}", topic, payloadStr);
                 } else {
                     log.info("收到 MQTT 消息: topic={}, payload长度={}", topic, payloadStr.length());
                     // HLTData 报文(约10分钟/条)，完整报文用 debug 级别避免日志刷屏
@@ -127,6 +131,8 @@ public class MqttConfig {
                 if (!payloadStr.isEmpty()) {
                     if (gateAction) {
                         mqttGateActionService.process(topic, payloadStr);
+                    } else if (topic != null && topic.equals("mthgq_data")) {
+                        mqttGateDataService.processMthPayload(payloadStr);
                     } else {
                         mqttGateDataService.process(payloadStr);
                     }

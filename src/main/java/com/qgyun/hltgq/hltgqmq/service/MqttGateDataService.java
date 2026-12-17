@@ -23,6 +23,8 @@ import java.sql.Timestamp;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * MQTT 闸门监测数据解析与入库服务
@@ -80,6 +82,9 @@ public class MqttGateDataService {
         PREFIX_MAP.put("QSDZ",  "渠首电站防洪闸");
         PREFIX_MAP.put("QSJSZ", "渠首进水闸");
         PREFIX_MAP.put("SMH",   "双庙湖节制闸");
+        // 麻塘湖灌区二批闸门（mthgq_data topic）
+        PREFIX_MAP.put("WJ",    "望江节制闸");
+        PREFIX_MAP.put("HN",    "怀宁节制闸");
     }
 
     /**
@@ -255,6 +260,278 @@ public class MqttGateDataService {
         } catch (Exception e) {
             log.error("MQTT 数据解析失败", e);
         }
+    }
+
+    // ======================== mthgq_data 变化推送解析 ========================
+
+    /**
+     * mthgq_data 标签正则：WJ_HMI_R_010.PV 或 HMI_R_010.PV
+     * 设备方口径：无前缀=怀宁节制闸，WJ_=望江节制闸（其余前缀按 PREFIX_MAP 兑底）
+     * group1=可选前缀, group2=类型(R/B), group3=编号
+     */
+    private static final Pattern MTH_TAG_PATTERN = Pattern.compile("^(?:([A-Za-z]+)_)?HMI_([A-Za-z]+)_(\\d+)(?:\\.PV)?$");
+
+    /** 帧组装入库节流间隔（变化推送高频，同站合并） */
+    private static final long MTH_FLUSH_INTERVAL_MS = 5000;
+
+    /** mth 点表 DI 位语义（每闸 8 位）：0遥控/1开运行/2关运行/3全开/4全关/5热过载/6-7备用 */
+    private static final String[] MTH_DI_NAMES = {
+        "remote", "open_run", "close_run", "full_open", "full_close", "overload", null, null
+    };
+
+    /** mthgq_data 站点当前帧缓存（变化推送只含变化的标签，需站内累积完整帧） */
+    private final ConcurrentMap<String, MthGateFrame> mthFrameCache = new ConcurrentHashMap<>();
+
+    /** 麻塘湖灌区闸门当前帧：水位站级共享，开度/DI按闸孔 */
+    private static class MthGateFrame {
+        Double upZ;
+        Double downZ;
+        final Map<Integer, Double> openDegree = new LinkedHashMap<>();
+        final Map<Integer, Map<String, Integer>> diStates = new LinkedHashMap<>();
+        Timestamp lastUpdate;
+        long lastFlushMs;
+    }
+
+    /**
+     * mthgq_data 报文：单标签变化推送（麻塘湖灌区二批闸门，与 HLTData 全量快照格式不同）
+     * {"names":["WJ_HMI_R_010.PV"],"vals":["0.962000"],"updatetime":["2026/12/17 11:35:50.2"]}
+     * 标签映射（点表）：R_008/R_009=1#/2#闸门开度，R_010/R_011=上/下游水位，B_nnn=DI状态；
+     * R_100/R_101 预置开度不入库。站内维护当前帧，标签变化更新帧后节流组装全帧入库，
+     * 复用 buildFieldMap/告警/Redis缓冲链路，tm 取报文 updatetime（设备时间）。
+     */
+    public void processMthPayload(String payload) {
+        try {
+            JsonNode root = objectMapper.readTree(payload);
+            JsonNode names = root.get("names");
+            JsonNode vals = root.get("vals");
+            JsonNode times = root.get("updatetime");
+            if (names == null || !names.isArray() || vals == null || !vals.isArray()) {
+                log.warn("mthgq_data 报文结构异常, 跳过: {}", payload);
+                return;
+            }
+            Timestamp receiveNow = new Timestamp(System.currentTimeMillis());
+            for (int i = 0; i < names.size(); i++) {
+                String tag = names.get(i).asText();
+                String val = i < vals.size() ? vals.get(i).asText() : "";
+                Timestamp devTime = (times != null && i < times.size())
+                        ? parseMthTime(times.get(i).asText()) : receiveNow;
+                processMthTag(tag, val, devTime, receiveNow);
+            }
+        } catch (Exception e) {
+            log.error("mthgq_data 报文解析失败", e);
+        }
+    }
+
+    /** 解析单标签并更新站内帧，节流后组装全帧入库 */
+    private void processMthTag(String tag, String val, Timestamp devTime, Timestamp receiveNow) {
+        Matcher m = MTH_TAG_PATTERN.matcher(tag);
+        if (!m.matches()) {
+            log.debug("mthgq_data 标签格式不识别, 跳过: tag={}", tag);
+            return;
+        }
+        String prefix = m.group(1);
+        String type = m.group(2);
+        int idx = Integer.parseInt(m.group(3));
+
+        // 设备方口径：无前缀=怀宁节制闸，WJ_=望江节制闸；其余前缀按映射表兑底
+        String baseName;
+        if (prefix == null || prefix.isEmpty()) {
+            baseName = "怀宁节制闸";
+        } else {
+            baseName = PREFIX_MAP.get(prefix);
+            if (baseName == null) {
+                log.warn("mthgq_data 前缀未映射站点, 跳过: prefix={}, tag={}", prefix, tag);
+                return;
+            }
+        }
+        String siteId = lookupSiteByName(baseName);
+        if (siteId == null) {
+            log.warn("MQTT站点名未匹配到平台站点, 报文跳过: prefix={}, siteName={}", prefix, baseName);
+            return;
+        }
+        // MQTT报文也标记站点在线
+        markSiteOnline(siteId);
+
+        MthGateFrame frame = mthFrameCache.computeIfAbsent(siteId, k -> new MthGateFrame());
+        Timestamp t = devTime != null ? devTime : receiveNow;
+
+        if ("R".equals(type)) {
+            Double v = parseMthDouble(val);
+            if (v == null) return;
+            if (idx == 8) {
+                frame.openDegree.put(1, scaleOpenDegree(v));
+            } else if (idx == 9) {
+                frame.openDegree.put(2, scaleOpenDegree(v));
+            } else if (idx == 10) {
+                frame.upZ = v;
+            } else if (idx == 11) {
+                frame.downZ = v;
+            } else {
+                // R_100/R_101 预置开度等：暂不入库
+                log.debug("mthgq_data R标签未映射, 忽略: tag={}, val={}", tag, val);
+                return;
+            }
+        } else if ("B".equals(type)) {
+            Integer v = parseMthInt(val);
+            if (v == null || (v != 0 && v != 1)) {
+                log.debug("mthgq_data B标签值异常, 忽略: tag={}, val={}", tag, val);
+                return;
+            }
+            int gateNo = idx / 8 + 1;
+            int bit = idx % 8;
+            String field = bit < MTH_DI_NAMES.length ? MTH_DI_NAMES[bit] : null;
+            if (field == null) {
+                // 备用位：不入库
+                return;
+            }
+            frame.diStates.computeIfAbsent(gateNo, k -> new LinkedHashMap<>()).put(field, v);
+        } else {
+            log.debug("mthgq_data 标签类型未识别, 跳过: tag={}", tag);
+            return;
+        }
+        frame.lastUpdate = t;
+
+        // 节流：距上次组帧入库不足 5s 只更新缓存
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - frame.lastFlushMs < MTH_FLUSH_INTERVAL_MS) {
+            return;
+        }
+        frame.lastFlushMs = nowMs;
+        flushMthFrame(siteId, baseName, prefix, frame);
+    }
+
+    /** 组装当前帧全量行：水位站级共享填每孔行，开度按孔；告警/留痕/缓冲与 HLTData 链路一致 */
+    private void flushMthFrame(String siteId, String baseName, String prefix, MthGateFrame frame) {
+        if (frame.lastUpdate == null) {
+            return;
+        }
+        // 站级挂靠1#设备随报文标在线
+        markDeviceOnline(lookupOrCreateDevice(baseName + "1#", siteId));
+
+        // 报文监测流水留痕：msg_text=当前帧快照(与HLTData全量快照同口径)；无前缀报文（怀宁闸）msg 用 HN 标识
+        insertMsgLog(baseName, prefix != null ? prefix : "HN", siteId, mthFrameSnapshot(frame), frame.lastUpdate);
+
+        Map<String, String> fields = mthFrameToFields(frame);
+        String upZ = frame.upZ != null ? String.valueOf(frame.upZ) : null;
+        String downZ = frame.downZ != null ? String.valueOf(frame.downZ) : null;
+
+        // 站级水位告警独立检查（挂靠1#孔设备，不依赖开度数据是否存在）
+        if (upZ != null || downZ != null) {
+            String gate1DeviceId = lookupOrCreateDevice(baseName + "1#", siteId);
+            if (gate1DeviceId != null) {
+                Map<String, Object> wlFieldMap = buildFieldMap(
+                        siteId, gate1DeviceId, 1, fields, upZ, downZ, frame.lastUpdate);
+                checkStationWaterLevelAlerts(siteId, gate1DeviceId, baseName, wlFieldMap, frame.lastUpdate);
+            }
+        }
+
+        // 逐孔写库：开度数据存在时按孔；水位-only 帧（设备仅推水位标签）挂靠 1# 孔写行，
+        // 否则 gate 表无行会导致展示层无数据且离线巡检误标站点离线
+        Set<Integer> gateNos = new TreeSet<>(frame.openDegree.keySet());
+        if (gateNos.isEmpty() && (frame.upZ != null || frame.downZ != null)) {
+            gateNos.add(1);
+        }
+        for (Integer gateNo : gateNos) {
+            String deviceName = baseName + gateNo + "#";
+            String deviceId = lookupOrCreateDevice(deviceName, siteId);
+            if (deviceId == null) {
+                continue;
+            }
+            markDeviceOnline(deviceId);
+            Map<String, Object> fieldMap = buildFieldMap(
+                    siteId, deviceId, gateNo, fields, upZ, downZ, frame.lastUpdate);
+            // 设备异常/阈值告警（开度按闸孔分别检查，站级水位已在上方独立检查）
+            checkDeviceAlerts(siteId, deviceId, baseName, gateNo, fieldMap, frame.lastUpdate);
+            // 优先写 Redis 持久化缓冲；Redis 不可用时降级内存缓存
+            if (!redisBuffer.save(siteId, fieldMap)) {
+                String cacheKey = siteId + "_" + deviceId + "_" + gateNo;
+                latestDataCache.put(cacheKey, fieldMap);
+            }
+        }
+        log.debug("mthgq_data 帧入库: site={}, 开度孔={}, upZ={}, downZ={}",
+                siteId, frame.openDegree.keySet(), frame.upZ, frame.downZ);
+    }
+
+    /** 帧转 HLTData 风格标签字段（复用 buildFieldMap）：R_xxx=开度(000/001)，B_xxx=DI位 */
+    private Map<String, String> mthFrameToFields(MthGateFrame frame) {
+        Map<String, String> fields = new LinkedHashMap<>();
+        for (Map.Entry<Integer, Double> e : frame.openDegree.entrySet()) {
+            fields.put("R_" + String.format("%03d", e.getKey() - 1), String.valueOf(e.getValue()));
+        }
+        for (Map.Entry<Integer, Map<String, Integer>> e : frame.diStates.entrySet()) {
+            int gateNo = e.getKey();
+            int bBase = (gateNo - 1) * 16;
+            for (Map.Entry<String, Integer> d : e.getValue().entrySet()) {
+                int hltqBit = -1;
+                for (int i = 0; i < MTH_DI_NAMES.length; i++) {
+                    if (d.getKey().equals(MTH_DI_NAMES[i])) {
+                        hltqBit = i + 1; // mth位 i → HLTData位 i+1（0遥控→remote，5热过载→overload）
+                        break;
+                    }
+                }
+                if (hltqBit > 0 && hltqBit < 8) {
+                    fields.put("B_" + String.format("%03d", bBase + hltqBit), String.valueOf(d.getValue()));
+                }
+            }
+        }
+        return fields;
+    }
+
+    /** 帧快照 JSON（留痕用） */
+    private String mthFrameSnapshot(MthGateFrame frame) {
+        try {
+            Map<String, Object> snap = new LinkedHashMap<>();
+            snap.put("up_z", frame.upZ);
+            snap.put("down_z", frame.downZ);
+            for (Map.Entry<Integer, Double> e : frame.openDegree.entrySet()) {
+                snap.put("R_" + String.format("%03d", e.getKey() - 1), e.getValue());
+            }
+            for (Map.Entry<Integer, Map<String, Integer>> e : frame.diStates.entrySet()) {
+                snap.put("DI_gate" + e.getKey(), e.getValue());
+            }
+            return objectMapper.writeValueAsString(snap);
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
+
+    /** 设备时间解析：2026/12/17 11:35:50.2 → Timestamp，失败返回 null */
+    private Timestamp parseMthTime(String text) {
+        try {
+            String t = text == null ? "" : text.trim();
+            if (t.isEmpty()) return null;
+            java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("yyyy/M/d H:m:s.S");
+            return new Timestamp(fmt.parse(t).getTime());
+        } catch (Exception e) {
+            log.debug("mthgq_data 时间解析失败: {}", text);
+            return null;
+        }
+    }
+
+    private Double parseMthDouble(String val) {
+        try {
+            return Double.parseDouble(val);
+        } catch (NumberFormatException e) {
+            log.debug("mthgq_data 数值解析失败, val={}", val);
+            return null;
+        }
+    }
+
+    private Integer parseMthInt(String val) {
+        try {
+            return Integer.parseInt(val);
+        } catch (NumberFormatException e) {
+            log.debug("mthgq_data 数值解析失败, val={}", val);
+            return null;
+        }
+    }
+
+    /** 开度兜底换算：开度仪原始值 mm（>50 超出物理上限 m），除以 1000 得 m；水位不缩放 */
+    private Double scaleOpenDegree(Double v) {
+        if (v != null && v > MAX_OPEN_DEGREE && v <= MAX_OPEN_DEGREE * 1000) {
+            return v / 1000.0;
+        }
+        return v;
     }
 
     /**
